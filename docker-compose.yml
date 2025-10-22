@@ -1,0 +1,133 @@
+version: '3.8'
+
+services:
+  # PostgreSQL database for auth-service
+  auth-db:
+    image: postgres:14-alpine
+    container_name: auth-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: auth_service_development
+    ports:
+      - "5433:5432"
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+    networks:
+      - medicalcloud-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for auth-service (tokens, cache)
+  auth-redis:
+    image: redis:7-alpine
+    container_name: auth-redis
+    ports:
+      - "6381:6379"
+    volumes:
+      - auth-redis-data:/data
+    networks:
+      - medicalcloud-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Auth Service API
+  auth-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: auth-service
+    command: bash -c "
+      bundle install &&
+      rm -f tmp/pids/server.pid &&
+      bundle exec rails db:create db:migrate &&
+      bundle exec rails server -b 0.0.0.0 -p 3001"
+    environment:
+      RAILS_ENV: development
+      DATABASE_URL: postgresql://postgres:postgres@auth-db:5432/auth_service_development
+      REDIS_URL: redis://auth-redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-your-secret-key-change-in-production}
+      SYNC_SECRET_TOKEN: ${SYNC_SECRET_TOKEN:-your-sync-secret-change-in-production}
+      RAILS_LOG_TO_STDOUT: "true"
+      RAILS_MASTER_KEY: ${RAILS_MASTER_KEY}
+    ports:
+      - "3001:3001"
+    volumes:
+      - .:/app
+      - bundle-cache:/usr/local/bundle
+    depends_on:
+      auth-db:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+    networks:
+      - medicalcloud-network
+    stdin_open: true
+    tty: true
+
+  # Sidekiq for background jobs
+  auth-sidekiq:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: auth-sidekiq
+    command: bash -c "bundle install && bundle exec sidekiq"
+    environment:
+      RAILS_ENV: development
+      DATABASE_URL: postgresql://postgres:postgres@auth-db:5432/auth_service_development
+      REDIS_URL: redis://auth-redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-your-secret-key-change-in-production}
+      SYNC_SECRET_TOKEN: ${SYNC_SECRET_TOKEN:-your-sync-secret-change-in-production}
+      RAILS_MASTER_KEY: ${RAILS_MASTER_KEY}
+    volumes:
+      - .:/app
+      - bundle-cache:/usr/local/bundle
+    depends_on:
+      auth-db:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+    networks:
+      - medicalcloud-network
+
+  # Sync Listener (Redis Pub/Sub for worker events)
+  auth-sync-listener:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: auth-sync-listener
+    command: bash -c "bundle install && bundle exec rails runner SyncListenerService.start"
+    environment:
+      RAILS_ENV: development
+      DATABASE_URL: postgresql://postgres:postgres@auth-db:5432/auth_service_development
+      REDIS_URL: redis://auth-redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-your-secret-key-change-in-production}
+      SYNC_SECRET_TOKEN: ${SYNC_SECRET_TOKEN:-your-sync-secret-change-in-production}
+      RAILS_MASTER_KEY: ${RAILS_MASTER_KEY}
+    volumes:
+      - .:/app
+      - bundle-cache:/usr/local/bundle
+    depends_on:
+      auth-db:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+    networks:
+      - medicalcloud-network
+    restart: unless-stopped
+
+volumes:
+  auth-db-data:
+  auth-redis-data:
+  bundle-cache:
+
+networks:
+  medicalcloud-network:
+    driver: bridge
+
